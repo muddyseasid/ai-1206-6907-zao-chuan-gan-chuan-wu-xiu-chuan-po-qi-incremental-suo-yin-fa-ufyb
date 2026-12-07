@@ -18,7 +18,11 @@ from drydock_bay_index.dock_yield_ranker import (
 )
 from drydock_bay_index.drydock_audit_store import DrydockAuditStore
 from drydock_bay_index.keel_block_inv_idx import BaySpec, KeelBlockInvertedIndex
-from drydock_bay_index.typhoon_delay_revoker import TyphoonDelayRevoker
+from drydock_bay_index.typhoon_delay_revoker import (
+    GateTopology,
+    GateTopologyRegistry,
+    TyphoonDelayRevoker,
+)
 
 from .sqlite_store import SQLiteGenerationStore
 
@@ -67,7 +71,8 @@ class DrydockDispatcher:
             draft_buckets_m=self.policy.get("draft_buckets_m", [6.0, 9.5, 13.0, 17.5, 22.0]),
             config_hash=initial_cfg_hash,
         )
-        self.revoker = TyphoonDelayRevoker()
+        self.gate_registry = self._build_gate_registry(self.seed.get("gate_topology", []))
+        self.revoker = TyphoonDelayRevoker(gate_registry=self.gate_registry)
         weights = self.policy.get("route_weights", {})
         self.retriever = BerthSlotRetriever(
             index=self.index,
@@ -95,6 +100,47 @@ class DrydockDispatcher:
             seed_bays=self.seed.get("bays", []),
         )
         self.evaluator = DockEvalHarness(default_k=int(self.policy.get("eval_top_k", 5)))
+
+    @staticmethod
+    def _build_gate_registry(raw_gates: Sequence[Mapping[str, Any]]) -> GateTopologyRegistry:
+        registry = GateTopologyRegistry()
+        for raw in raw_gates:
+            registry.register_gate(
+                GateTopology(
+                    gate_id=str(raw["gate_id"]).strip().upper(),
+                    bay_ids=tuple(raw.get("bay_ids", ())),
+                    gate_name=str(raw.get("gate_name", "")).strip(),
+                )
+            )
+        return registry
+
+    def update_gate_topology(self, raw_gates: Sequence[Mapping[str, Any]], operator: str = "gate-rule-operator") -> dict[str, Any]:
+        """检修规则更新：替换坞门拓扑并立即使召回缓存失效，旧检索结果不再被复用。"""
+        prev_fingerprint = self.revoker.rule_fingerprint()
+        registry = self._build_gate_registry(raw_gates)
+        self.revoker.replace_gate_topology(registry.gates)
+        self.gate_registry = self.revoker.gate_registry
+        self.retriever.invalidate_recall_cache()
+        new_fingerprint = self.revoker.rule_fingerprint()
+        ptr = self.gen_controller.current_pointer()
+        voucher = self.audit_store.record_voucher(
+            action="CONFIG_INVALIDATE",
+            generation_id=str(ptr["active_gen_id"]),
+            version=int(ptr["version"]),
+            config_hash=self.gen_controller.config_hash,
+            affected_slots=(),
+            operator=operator,
+            reason=f"gate topology rule updated {prev_fingerprint} -> {new_fingerprint}",
+        )
+        return {
+            "ok": True,
+            "previous_rule_fingerprint": prev_fingerprint,
+            "rule_fingerprint": new_fingerprint,
+            "gate_count": len(registry.gates),
+            "gates": [g.to_dict() for g in registry.gates],
+            "recall_cache_invalidated": True,
+            "voucher_hash": voucher.voucher_hash,
+        }
 
     def close(self) -> None:
         self.store.close()
@@ -136,6 +182,8 @@ class DrydockDispatcher:
         batch_id: str = "rev-batch",
     ) -> dict[str, Any]:
         res = self.revoker.apply_revocation_batch(notices=notices, batch_id=batch_id)
+        # 墓碑状态变化即检修规则指纹变化，主动失效召回缓存，旧检索结果立即作废
+        self.retriever.invalidate_recall_cache()
         ptr = self.gen_controller.current_pointer()
         affected = [t.slot_id or t.bay_id for t in res.applied_tombstones]
         voucher = self.audit_store.record_voucher(
@@ -153,6 +201,7 @@ class DrydockDispatcher:
             "applied_count": len(res.applied_tombstones),
             "rejected_count": len(res.rejected_notices),
             "applied_tombstones": [t.to_dict() for t in res.applied_tombstones],
+            "rule_fingerprint": self.revoker.rule_fingerprint(),
             "voucher_hash": voucher.voucher_hash,
             "persist_status": persist.status_code,
         }
@@ -210,6 +259,9 @@ class DrydockDispatcher:
         reason: str = "typhoon delay rollback",
     ) -> dict[str, Any]:
         reverted_tombstones = self.revoker.rollback_batch(typhoon_batch_id) if typhoon_batch_id else []
+        # 仅目标批次的墓碑被翻转；无论是否有实际翻转都刷新召回缓存以保证读到最新规则状态
+        if typhoon_batch_id:
+            self.retriever.invalidate_recall_cache()
         res = self.gen_controller.rollback_generation(
             target_gen_id=target_gen_id,
             expected_version=expected_version,
@@ -219,6 +271,7 @@ class DrydockDispatcher:
         )
         payload = res.to_dict()
         payload["reverted_tombstones"] = reverted_tombstones
+        payload["rule_fingerprint"] = self.revoker.rule_fingerprint()
         return payload
 
     def run_eval_suite(self, queries: Sequence[dict[str, Any]], k: int = 3, suite_name: str = "offline-eval") -> dict[str, Any]:

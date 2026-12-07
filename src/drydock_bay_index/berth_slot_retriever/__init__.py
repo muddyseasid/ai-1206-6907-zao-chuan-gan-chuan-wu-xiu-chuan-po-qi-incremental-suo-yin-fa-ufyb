@@ -5,6 +5,8 @@ from __future__ import annotations
 from .contracts import (
     BerthRecallCandidate,
     BerthRecallResult,
+    CapacityBasis,
+    GateClearanceBasis,
     VesselQuerySpec,
 )
 from .service import BerthSlotRetriever, fuse_rrf_with_ips
@@ -13,6 +15,8 @@ __all__ = [
     "BerthRecallCandidate",
     "BerthRecallResult",
     "BerthSlotRetriever",
+    "CapacityBasis",
+    "GateClearanceBasis",
     "VesselQuerySpec",
     "fuse_rrf_with_ips",
 ]

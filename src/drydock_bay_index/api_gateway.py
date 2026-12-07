@@ -15,6 +15,7 @@ ROUTE_CATALOG = [
     {"method": "POST", "path": "/api/v1/deltas/ingest", "description": "Ingest berth deltas and normalize vessel aliases"},
     {"method": "POST", "path": "/api/v1/index/build", "description": "Build and merge keel-block inverted index segments"},
     {"method": "POST", "path": "/api/v1/typhoon/revoke", "description": "Apply typhoon/gate half-open window revocations"},
+    {"method": "POST", "path": "/api/v1/gate-topology/update", "description": "Replace shared gate topology rules and invalidate stale recall results"},
     {"method": "POST", "path": "/api/v1/berths/search", "description": "Multi-route RRF berth recall and yield ranking"},
     {"method": "POST", "path": "/api/v1/generations/switch", "description": "Optimistic-locked generation pointer switch"},
     {"method": "POST", "path": "/api/v1/generations/rollback", "description": "Rollback to an earlier clean dock generation"},
@@ -114,6 +115,15 @@ class DrydockRequestHandler(BaseHTTPRequestHandler):
                 result = disp.apply_typhoon_revocation(
                     notices=body.get("notices", []),
                     batch_id=str(body.get("batch_id", "api-rev-batch")),
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/api/v1/gate-topology/update":
+                gates = body.get("gate_topology", body.get("gates", []))
+                result = disp.update_gate_topology(
+                    raw_gates=gates,
+                    operator=str(body.get("operator", "api-gate-operator")),
                 )
                 self._send_json(HTTPStatus.OK, result)
                 return

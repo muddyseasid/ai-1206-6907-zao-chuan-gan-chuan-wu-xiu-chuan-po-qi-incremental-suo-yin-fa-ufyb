@@ -30,6 +30,9 @@ def _build_parser() -> argparse.ArgumentParser:
     revoke_p = sub.add_parser("revoke", help="应用台风/坞门检修撤单通知")
     revoke_p.add_argument("--input", required=True, help="撤单通知 JSON 文件路径")
 
+    gate_p = sub.add_parser("gate-rules", help="更新共用坞门拓扑规则并失效旧检索结果")
+    gate_p.add_argument("--input", required=True, help="坞门拓扑规则 JSON 文件路径")
+
     search_p = sub.add_parser("search", help="执行多路召回与精排查询")
     search_p.add_argument("--length", type=float, default=280.0)
     search_p.add_argument("--beam", type=float, default=44.0)
@@ -96,6 +99,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 notices=payload.get("notices", []),
                 batch_id=str(payload.get("revocation_batch_id", "cli-revoke")),
             )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "gate-rules":
+            payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            gates = payload.get("gate_topology", payload.get("gates", payload)) if isinstance(payload, dict) else payload
+            result = dispatcher.update_gate_topology(gates, operator="cli-gate-operator")
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 

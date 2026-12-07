@@ -10,6 +10,8 @@ from drydock_bay_index.typhoon_delay_revoker.service import TyphoonDelayRevoker
 from .contracts import (
     BerthRecallCandidate,
     BerthRecallResult,
+    CapacityBasis,
+    GateClearanceBasis,
     VesselQuerySpec,
 )
 
@@ -53,7 +55,7 @@ def fuse_rrf_with_ips(
 
 
 class BerthSlotRetriever:
-    """干船坞泊位多路召回、RRF 秩融合与台风/修期冲突阻断器。"""
+    """干船坞泊位多路召回、RRF 秩融合与台风/坞门检修冲突阻断器。"""
 
     def __init__(
         self,
@@ -108,6 +110,72 @@ class BerthSlotRetriever:
         self._recall_cache.clear()
         return True
 
+    def invalidate_recall_cache(self) -> None:
+        """检修规则/墓碑状态变化时主动使召回缓存失效（规则更新后旧结果立即失效）。"""
+        self._cache_valid = False
+        self._recall_cache.clear()
+
+    def _build_capacity_basis(self, query: VesselQuerySpec, slot: IndexedBaySlot) -> CapacityBasis:
+        bay = slot.bay_spec
+        return CapacityBasis(
+            vessel_length_m=query.vessel_length_m,
+            bay_max_length_m=bay.max_length_m,
+            length_margin_m=bay.max_length_m - query.vessel_length_m,
+            vessel_beam_m=query.vessel_beam_m,
+            bay_max_beam_m=bay.max_beam_m,
+            beam_margin_m=bay.max_beam_m - query.vessel_beam_m,
+            vessel_draft_m=query.draft_m,
+            bay_max_draft_m=bay.max_draft_m,
+            draft_margin_m=bay.max_draft_m - query.draft_m,
+            vessel_keel_tpm=query.keel_load_tpm,
+            bay_keel_capacity_tpm=bay.keel_capacity_tpm,
+            keel_margin_tpm=bay.keel_capacity_tpm - query.keel_load_tpm,
+            required_crane_t=query.required_crane_t,
+            bay_crane_tonnage=bay.crane_tonnage,
+            crane_margin_t=bay.crane_tonnage - query.required_crane_t,
+            required_shore_kv=query.required_shore_kv,
+            bay_shore_power_kv=bay.shore_power_kv,
+            shore_margin_kv=bay.shore_power_kv - query.required_shore_kv,
+            tugs_needed=query.tugs_needed,
+            bay_tug_slots=bay.tug_slots,
+            tug_margin=bay.tug_slots - query.tugs_needed,
+            humidity_limit=query.coating_humidity_limit,
+            bay_humidity_max=bay.coating_humidity_max,
+            humidity_margin=bay.coating_humidity_max - query.coating_humidity_limit,
+        )
+
+    def _build_gate_basis(
+        self,
+        query: VesselQuerySpec,
+        slot: IndexedBaySlot,
+        gate_evidence: list,
+    ) -> GateClearanceBasis:
+        topology = self._revoker.gate_registry.gate_for_bay(slot.bay_id)
+        checked_notices = tuple(
+            sorted({ev.notice_id for ev in gate_evidence})
+        )
+        if topology is None:
+            return GateClearanceBasis(
+                gate_id="",
+                gate_name="",
+                shared_gate=False,
+                served_bay_ids=(slot.bay_id,),
+                query_start_ts=query.desired_start_ts,
+                query_end_ts=query.desired_end_ts,
+                clear=not gate_evidence,
+                checked_notice_ids=checked_notices,
+            )
+        return GateClearanceBasis(
+            gate_id=topology.gate_id,
+            gate_name=topology.gate_name,
+            shared_gate=topology.shared,
+            served_bay_ids=topology.bay_ids,
+            query_start_ts=query.desired_start_ts,
+            query_end_ts=query.desired_end_ts,
+            clear=not gate_evidence,
+            checked_notice_ids=checked_notices,
+        )
+
     def _compute_rule_score(self, query: VesselQuerySpec, slot: IndexedBaySlot) -> float:
         bay = slot.bay_spec
         draft_margin = max(0.0, bay.max_draft_m - query.draft_m)
@@ -147,7 +215,12 @@ class BerthSlotRetriever:
         return 0.65 * cos_sim + 0.35 * jaccard
 
     def retrieve(self, query: VesselQuerySpec, include_blocked: bool = False) -> BerthRecallResult:
-        cache_key = f"{self._config_hash}|{query.query_id}|{query.desired_start_ts}|{query.desired_end_ts}|{include_blocked}"
+        # 缓存键纳入检修规则指纹：坞门拓扑或墓碑批次任何变化都会令旧缓存失效
+        rule_fp = self._revoker.rule_fingerprint()
+        cache_key = (
+            f"{self._config_hash}|{rule_fp}|{query.query_id}|{query.desired_start_ts}|"
+            f"{query.desired_end_ts}|{include_blocked}"
+        )
         if self._cache_valid and cache_key in self._recall_cache:
             cached = self._recall_cache[cache_key]
             return BerthRecallResult(
@@ -156,6 +229,7 @@ class BerthSlotRetriever:
                 candidates=list(cached.candidates),
                 blocked_slots=dict(cached.blocked_slots),
                 cache_hit=True,
+                rule_fingerprint=cached.rule_fingerprint,
             )
 
         postings = self._index.query_postings(
@@ -171,31 +245,49 @@ class BerthSlotRetriever:
 
         eligible_slots: list[IndexedBaySlot] = []
         blocked_slots: dict[str, list[str]] = {}
+        basis_by_slot: dict[str, tuple[CapacityBasis, GateClearanceBasis, tuple[dict, ...]]] = {}
 
         for slot in postings:
             bay = slot.bay_spec
-            reasons: list[str] = []
+            capacity_reasons: list[str] = []
             if (
                 query.vessel_length_m > bay.max_length_m
                 or query.vessel_beam_m > bay.max_beam_m
                 or query.draft_m > bay.max_draft_m
                 or query.keel_load_tpm > bay.keel_capacity_tpm
             ):
-                reasons.append("PHYSICAL_CAPACITY_EXCEEDED")
+                capacity_reasons.append("PHYSICAL_CAPACITY_EXCEEDED")
             if query.required_crane_t > bay.crane_tonnage:
-                reasons.append("CRANE_CAPACITY_INSUFFICIENT")
+                capacity_reasons.append("CRANE_CAPACITY_INSUFFICIENT")
             if query.tugs_needed > bay.tug_slots:
-                reasons.append("TUG_SLOTS_INSUFFICIENT")
+                capacity_reasons.append("TUG_SLOTS_INSUFFICIENT")
 
+            # 台风滞港等非坞门类墓碑：仅作用于通知单上的具体 bay/slot
             tombstones = self._revoker.check_slot_conflicts(
                 bay_id=slot.bay_id,
                 slot_id=slot.slot_id,
                 start_ts=query.desired_start_ts,
                 end_ts=query.desired_end_ts,
             )
-            for stone in tombstones:
-                reasons.append(f"REVOKED:{stone.notice_id}:{stone.reason}")
+            schedule_reasons = [
+                f"REVOKED:{stone.notice_id}:{stone.reason}" for stone in tombstones
+            ]
 
+            # 坞门检修证据：本泊位直接检修 + 共用门的内外坞姊妹泊位传播
+            gate_evidence = self._revoker.gate_conflicts(
+                bay_id=slot.bay_id,
+                start_ts=query.desired_start_ts,
+                end_ts=query.desired_end_ts,
+            )
+            for ev in gate_evidence:
+                schedule_reasons.append(ev.reason_token())
+
+            capacity_basis = self._build_capacity_basis(query, slot)
+            gate_basis = self._build_gate_basis(query, slot, gate_evidence)
+            gate_evidence_dicts = tuple(ev.to_dict() for ev in gate_evidence)
+            basis_by_slot[slot.slot_id] = (capacity_basis, gate_basis, gate_evidence_dicts)
+
+            reasons = capacity_reasons + schedule_reasons
             if reasons:
                 blocked_slots[slot.slot_id] = reasons
                 if include_blocked:
@@ -226,6 +318,20 @@ class BerthSlotRetriever:
             union_tags = q_tags | s_tags
             tag_ratio = (len(q_tags & s_tags) / len(union_tags)) if union_tags else 0.0
             reasons = tuple(blocked_slots.get(slot.slot_id, ()))
+            capacity_basis, gate_basis, gate_evidence_dicts = basis_by_slot[slot.slot_id]
+            is_blocked = bool(reasons)
+
+            eligibility_basis: list[str] = []
+            if not is_blocked:
+                eligibility_basis.append("CAPACITY_SATISFIED")
+                if gate_basis.clear:
+                    eligibility_basis.append(
+                        f"GATE_CLEAR:{gate_basis.gate_id or 'UNREGISTERED'}"
+                    )
+                eligibility_basis.append(
+                    f"WINDOW_FREE:[{query.desired_start_ts},{query.desired_end_ts})"
+                )
+
             candidates.append(
                 BerthRecallCandidate(
                     slot_id=slot.slot_id,
@@ -244,8 +350,13 @@ class BerthSlotRetriever:
                     crane_margin_t=bay.crane_tonnage - query.required_crane_t,
                     humidity_headroom=bay.coating_humidity_max - query.coating_humidity_limit,
                     tag_overlap_ratio=tag_ratio,
-                    typhoon_blocked=bool(reasons),
+                    typhoon_blocked=is_blocked,
                     blocking_reasons=reasons,
+                    capacity_basis=capacity_basis,
+                    gate_basis=gate_basis,
+                    gate_evidence=gate_evidence_dicts,
+                    eligible=not is_blocked,
+                    eligibility_basis=tuple(eligibility_basis),
                 )
             )
 
@@ -257,6 +368,7 @@ class BerthSlotRetriever:
             candidates=limited,
             blocked_slots=blocked_slots,
             cache_hit=False,
+            rule_fingerprint=rule_fp,
         )
         self._recall_cache[cache_key] = result
         self._cache_valid = True
